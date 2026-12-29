@@ -7,8 +7,8 @@
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
 <title>AMA · Review monitor</title>
-<link rel="stylesheet" href="../monitor.css">
-<script defer src="../monitor.js"></script>
+<link rel="stylesheet" href="../monitor.css?v=2">
+<script defer src="../monitor.js?v=2"></script>
 </head>
 <body>
 <header><div class="wrap top">
@@ -19,11 +19,13 @@
 <article>
 <div class="eyebrow">Private workspace</div>
 <h1 id="title">Review overview</h1>
-<p>Choose your AMA monitor key to view the latest encrypted update. Your browser uses the key on this device.</p>
+<p id="intro">Choose your AMA monitor key to open the latest update. Your key stays on this device.</p>
 <input type="file" id="key" hidden>
+<label id="trust" for="remember"><input type="checkbox" id="remember" checked><span>Remember this browser<small>Use only on a private device. Anyone using this browser profile can open both views.</small></span></label>
 <button class="primary" id="choose">Choose key file</button>
+<button class="primary" id="retry" hidden>Retry update</button>
 <p id="error" role="alert"></p>
-<details><summary>Where is my key?</summary><p>On the server PC, open the local dashboard and choose <b>Remote access → Download key</b>. Transfer the file privately to this device. Anyone with the file can read the updates.</p></details>
+<details><summary>Where is my key?</summary><p>On the server PC, open the local dashboard and choose <b>Remote access → Download key</b>. Transfer the file privately to this device. Anyone with the file can read the updates.</p><p>Use <b>Forget browser</b> to remove saved access. Choose the new file if the administrator replaces the key.</p></details>
 </article><small>Read-only access · Drawing files stay on the server PC</small>
 </div>
 <main class="wrap" hidden>
