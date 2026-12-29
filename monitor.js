@@ -13,12 +13,52 @@ const card=(title,body)=>'<article><h2>'+esc(title)+'</h2>'+body+'</article>'
 const metrics=entries=>'<div class="metrics">'+entries.map(([k,v])=>'<article><small>'+esc(k)+'</small><div class="metric">'+esc(v)+'</div></article>').join('')+'</div>'
 const isLive=()=>location.pathname.endsWith('/live/')
 let secret,data,selected='',pending=false,generation=0,lastTry=0,failed='',hiddenSince=0
+let remembered='',saveAfterUnlock=false,storageWarning=''
+const intro=el('intro').textContent
+let peers
+try{
+ peers=new BroadcastChannel('ama-review-monitor')
+ peers.onmessage=e=>{if(e.data==='forget')clearMemory()}
+}catch{}
+// Structured cloning keeps the Web Crypto key non-extractable. Never persist file
+// bytes, decrypted data, URLs or tokens. Both views use this same origin.
+function keyStore(mode,record){
+ return new Promise((resolve,reject)=>{
+  const request=indexedDB.open('ama-review-monitor',1)
+  let blocked=false
+  request.onupgradeneeded=()=>request.result.createObjectStore('keys')
+  request.onblocked=()=>{blocked=true;reject(Error())}
+  request.onerror=()=>reject(request.error)
+  request.onsuccess=()=>{
+   const db=request.result
+   if(blocked){db.close();return}
+   try{
+    const tx=db.transaction('keys',mode==='read'?'readonly':'readwrite')
+    const store=tx.objectStore('keys')
+    let current
+    tx.onabort=()=>reject(tx.error)
+    tx.oncomplete=()=>resolve(current)
+    if(mode==='save')store.put(record,'viewer')
+    else if(mode==='forget')store.delete('viewer')
+    else{
+     const read=store.get('viewer')
+     read.onsuccess=()=>{
+      current=read.result
+      // A stale tab must never remove a newer key installed by another tab.
+      if(mode==='revoke'&&current?.id===record)store.delete('viewer')
+     }
+    }
+   }catch(err){reject(err)}
+   finally{db.close()}
+  }
+ })
+}
 function freshness(){
  if(!data)return
  const age=Date.now()/1000-data.at
  const old=age>360||age< -90
  el('age').textContent=(old?'Last known update':'Updated')+' · '+date(data.at*1000)
- el('warning').textContent=[failed,old?'Updates are stale. The PC or its connection may be offline. These readings are historical.':''].filter(Boolean).join(' ')
+ el('warning').textContent=[storageWarning,failed,old?'Updates are stale. The PC or its connection may be offline. These readings are historical.':''].filter(Boolean).join(' ')
  el('warning').hidden=!el('warning').textContent
 }
 function render(){
@@ -26,7 +66,11 @@ function render(){
  document.title='AMA · '+(live?'Live review':'Overview')
  el('title').textContent=live?'Live review':'Review overview'
  for(const id of ['home','live'])el(id).setAttribute('aria-current',live===(id==='live')?'page':'false')
- el('unlock').hidden=!!data;app.hidden=el('lock').hidden=!data
+ el('unlock').hidden=!!data;app.hidden=!data;el('lock').hidden=!secret
+ el('lock').textContent=remembered?'Forget browser':'Lock viewer'
+ el('intro').textContent=secret?(remembered?'Checking the latest update with your saved key.':'Checking the latest encrypted update.'):intro
+ el('choose').hidden=el('trust').hidden=!!secret
+ el('retry').hidden=!secret||pending
  if(!data){el('view').replaceChildren();return}
  freshness()
  let html='<div class="between"><h1>'+el('title').textContent+'</h1>'+badge(data.paused?'Analysis paused':'Read only',data.paused?'warn':'')+'</div>'
@@ -62,16 +106,45 @@ for(const id of ['home','live']){
 }
 window.onpopstate=render
 el('view').onclick=e=>{const id=e.target.dataset.job;if(id){selected=id;go(true)}}
-function lock(){
+function clearMemory(message=''){
  generation++;secret=null;data=null;selected='';failed='';el('key').value=''
+ pending=false;remembered='';saveAfterUnlock=false;storageWarning=''
+ el('refresh').disabled=el('choose').disabled=false
  el('age').textContent=el('error').textContent=el('warning').textContent=''
+ el('error').textContent=message
  render()
+}
+async function lock(){
+ const forget=!!remembered||saveAfterUnlock
+ clearMemory()
+ if(!forget)return
+ const g=generation
+ el('choose').disabled=true
+ try{
+  await keyStore('forget')
+  peers?.postMessage('forget')
+ }catch{
+  if(g===generation)el('error').textContent='Could not remove the saved key. Clear this site’s data in browser settings.'
+ }finally{if(g===generation)el('choose').disabled=false}
+}
+async function restore(){
+ const g=++generation
+ el('choose').disabled=true
+ let entry
+ try{entry=await keyStore('read')}catch{}
+ if(g!==generation)return
+ el('choose').disabled=false
+ const k=entry?.key
+ if(!entry?.id||k?.type!=='secret'||k.extractable!==false||k.algorithm?.name!=='AES-GCM'||k.algorithm.length!==256||!k.usages?.includes('decrypt'))return
+ remembered=entry.id;secret=k
+ await refresh()
 }
 async function refresh(){
  if(!secret||pending)return
  pending=true;lastTry=Date.now()
  const g=generation
  el('refresh').disabled=el('choose').disabled=true
+ if(!data){el('error').textContent='';render()}
  let reason='Could not reach GitHub. Check your connection and try again.'
  try{
   const res=await fetch(endpoint,{cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(18000)})
@@ -80,18 +153,51 @@ async function refresh(){
   const packet=(await res.json()).body
   if(g!==generation)return
   if(typeof packet!=='string'||!packet.startsWith('AMA1.'))throw Error()
-  reason='Unable to unlock this update. Check the key and try again.'
   const bytes=decode(packet.slice(5))
-  const raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(0,12),additionalData:new TextEncoder().encode('ama-review-monitor/status-v1')},secret,bytes.slice(12))
+  // Only a complete v1 frame can indicate that a key has been replaced.
+  if(bytes.length!==12+16384+16)throw Error()
+  let raw
+  try{
+   raw=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(0,12),additionalData:new TextEncoder().encode('ama-review-monitor/status-v1')},secret,bytes.slice(12))
+  }catch(err){
+   if(g!==generation)return
+   if(err.name!=='OperationError')throw err
+   const oldId=remembered
+   clearMemory(oldId?'The saved key cannot unlock this update. Choose the latest key from Remote access.':'Unable to unlock this update. Check the key and try again.')
+   if(oldId){
+    const next=generation
+    try{await keyStore('revoke',oldId)}
+    catch{if(next===generation)el('error').textContent+=' Clear this site’s data to remove the old key.'}
+   }
+   return
+  }
   if(g!==generation)return
   const snapshot=JSON.parse(new TextDecoder().decode(raw))
-  if(!Number.isSafeInteger(snapshot.at)||snapshot.at<(data?.at||0))throw Error()
+  reason='GitHub returned an older or unreadable update. Try again shortly.'
+  if(!Number.isSafeInteger(snapshot.at)||snapshot.at<(data?.at||0)||!Array.isArray(snapshot.reviews))throw Error()
+  if(saveAfterUnlock){
+   const id=crypto.randomUUID()
+   try{
+    await keyStore('save',{key:secret,id})
+    if(g!==generation)return
+    remembered=id
+   }catch{
+    if(g!==generation)return
+    storageWarning='This browser could not save your key. Access will last for this page only.'
+   }
+   saveAfterUnlock=false
+  }
   data=snapshot;failed='';render()
  }catch{
   if(g!==generation)return
-  if(!data){lock();el('error').textContent=reason}
+  if(!data)el('error').textContent=reason
   else{failed=reason;freshness()}
- }finally{pending=false;el('refresh').disabled=el('choose').disabled=false}
+ }finally{
+  if(g===generation){
+   pending=false;el('refresh').disabled=el('choose').disabled=false
+   if(!data)render()
+  }
+ }
 }
 el('key').onchange=async e=>{
  const file=e.target.files[0];e.target.value=''
@@ -105,15 +211,16 @@ el('key').onchange=async e=>{
   if(bytes.length!==32)throw Error()
   const k=await crypto.subtle.importKey('raw',bytes,'AES-GCM',false,['decrypt'])
   if(g!==generation)return
-  secret=k;el('error').textContent='Retrieving encrypted update…';await refresh()
- }catch{lock();el('error').textContent='Choose a valid AMA monitor key file.'}
+  secret=k;saveAfterUnlock=el('remember').checked;await refresh()
+ }catch{if(g===generation)clearMemory('Choose a valid AMA monitor key file.')}
 }
 el('choose').onclick=()=>el('key').click()
-el('refresh').onclick=refresh;el('lock').onclick=lock
-window.addEventListener('pagehide',lock)
+el('refresh').onclick=el('retry').onclick=refresh;el('lock').onclick=lock
+window.addEventListener('pagehide',()=>clearMemory())
+window.addEventListener('pageshow',event=>{if(event.persisted)restore()})
 document.addEventListener('visibilitychange',()=>{
  if(document.hidden){hiddenSince=Date.now();return}
- if(hiddenSince&&Date.now()-hiddenSince>=900000)lock()
+ if(!remembered&&hiddenSince&&Date.now()-hiddenSince>=900000)clearMemory()
  tick()
 })
 function tick(){
@@ -123,4 +230,5 @@ function tick(){
 }
 setInterval(tick,5000)
 render()
+restore()
 })()
